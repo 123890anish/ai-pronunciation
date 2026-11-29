@@ -1,0 +1,325 @@
+diff --git a/assessments/views.py b/assessments/views.py
+index 74e60f8..4947c1d 100644
+--- a/assessments/views.py
++++ b/assessments/views.py
+@@ -18,7 +18,12 @@ from assessments.forms import AudioSubmissionForm
+ from assessments.models import Assessment
+ from assessments.services import get_dashboard_context, process_user_audio_assessment
+ from configure import get_config
+-from hardware.serial_bridge import bridge, send_not_recognized, send_recognized
++from hardware.serial_bridge import (
++    bridge,
++    send_audio_state,
++    send_not_recognized,
++    send_recognized,
++)
+ from hardware.state import button_state, led_state
+ from llm.model import check_ollama_health
+ 
+@@ -368,7 +373,10 @@ def api_hardware_led(request):
+ 
+     detected = bool(payload["audio_detected"])
+     source = str(payload.get("source", "browser")).strip() or "browser"
+-    if source == "manual_test" or payload.get("send_serial"):
++    if source == "live_mic":
++        # Live level while the browser is recording -> drive the physical Green/Red LED now
++        send_audio_state(detected, source="live_mic")
++    elif source == "manual_test" or payload.get("send_serial"):
+         if detected:
+             send_recognized()
+         else:
+diff --git a/hardware/serial_bridge.py b/hardware/serial_bridge.py
+index b5bf3a3..aa257d7 100644
+--- a/hardware/serial_bridge.py
++++ b/hardware/serial_bridge.py
+@@ -54,6 +54,21 @@ DEFAULT_SERVER = "http://127.0.0.1:8000"
+ LED_POLL_INTERVAL_SECONDS = 0.25
+ RECONNECT_INTERVAL_SECONDS = 2.0
+ LIVENESS_REFRESH_SECONDS = 4.0
++SILENT_PORT_WARN_SECONDS = 10.0
++
++# Host -> ESP32 command vocabulary. The repo contains two firmware descriptions that do NOT
++# understand each other, so the vocabulary is selected with ESP32_FIRMWARE in .env:
++#   arduino      (default) RECOGNIZED / NOT_RECOGNIZED  -> hardware/README.md sketch, 2.5 s pulse
++#   micropython            AUDIO_DETECTED / NO_AUDIO     -> hardware/esp32_pushbutton.py, level-based
++_LED_COMMANDS = {
++    "arduino": {True: "RECOGNIZED", False: "NOT_RECOGNIZED"},
++    "micropython": {True: "AUDIO_DETECTED", False: "NO_AUDIO"},
++}
++
++
++def _led_command(detected: bool) -> str:
++    firmware = os.getenv("ESP32_FIRMWARE", "arduino").strip().lower()
++    return _LED_COMMANDS.get(firmware, _LED_COMMANDS["arduino"])[bool(detected)]
+ 
+ _ESP32_PORT_TOKENS = (
+     "303A",  # Espressif native USB-Serial/JTAG (ESP32-S3)
+@@ -323,8 +338,10 @@ class ESP32SerialBridge:
+ 
+                 logger.info("Connected to ESP32-S3 on %s @ %d baud", target_port, baud)
+                 button_state.record_event("ready", pin=4, port=target_port)
+-                last_liveness_refresh = time.monotonic()
++                opened_at = last_liveness_refresh = time.monotonic()
+                 rx_buffer = ""
++                received_any = False
++                warned_silent = False
+ 
+                 while not self._stop_event.is_set():
+                     with self._state_lock:
+@@ -332,6 +349,7 @@ class ESP32SerialBridge:
+                             break
+                     chunk = ser.readline().decode("utf-8", errors="ignore")
+                     if chunk:
++                        received_any = True
+                         rx_buffer += chunk
+                         while "\n" in rx_buffer or "\r" in rx_buffer:
+                             line, sep, rest = rx_buffer.replace("\r\n", "\n").replace("\r", "\n").partition("\n")
+@@ -343,10 +361,24 @@ class ESP32SerialBridge:
+                         last_liveness_refresh = time.monotonic()
+                     else:
+                         now = time.monotonic()
++                        if (
++                            not received_any
++                            and not warned_silent
++                            and now - opened_at >= SILENT_PORT_WARN_SECONDS
++                        ):
++                            warned_silent = True
++                            logger.warning(
++                                "%s is open but the device has sent no data for %.0fs. "
++                                "'ESP32 Ready' only means the COM port opened (the bridge "
++                                "synthesises heartbeats). Fine if your firmware is silent until a "
++                                "button press; otherwise check firmware, port and cable.",
++                                target_port,
++                                SILENT_PORT_WARN_SECONDS,
++                            )
+                         if now - last_liveness_refresh >= LIVENESS_REFRESH_SECONDS:
+                             button_state.record_event("heartbeat", pin=4, port=target_port)
+                             last_liveness_refresh = now
+-            except (serial.SerialException, OSError, ValueError) as exc:
++            except (serial.SerialException, OSError, ValueError, TypeError) as exc:
+                 logger.debug(
+                     "ESP32-S3 unavailable on %s (%s). Retrying in %.1fs...",
+                     target_port,
+@@ -386,13 +418,19 @@ def send_command(command: str) -> bool:
+ def send_recognized() -> bool:
+     """Turn ON Green LED (GPIO 6) for 2.5s by sending RECOGNIZED\\n to ESP32-S3."""
+     led_state.set_audio_detected(True, source="recognized", force_pulse=True)
+-    return bridge.send_command("RECOGNIZED")
++    return bridge.send_command(_led_command(True))
+ 
+ 
+ def send_not_recognized() -> bool:
+     """Turn ON Red LED (GPIO 5) for 2.5s by sending NOT_RECOGNIZED\\n to ESP32-S3."""
+     led_state.set_audio_detected(False, source="not_recognized", force_pulse=True)
+-    return bridge.send_command("NOT_RECOGNIZED")
++    return bridge.send_command(_led_command(False))
++
++
++def send_audio_state(detected: bool, source: str = "live_mic") -> bool:
++    """Live level indication while recording: Green = audio detected, Red = no audio."""
++    led_state.set_audio_detected(detected, source=source)
++    return bridge.send_command(_led_command(detected))
+ 
+ 
+ def send_reset() -> bool:
+diff --git a/hardware/tests.py b/hardware/tests.py
+index 3939fbb..7e77fe7 100644
+--- a/hardware/tests.py
++++ b/hardware/tests.py
+@@ -426,3 +426,71 @@ class HardwareSSEAndRecordViewTests(TestCase):
+             self.assertEqual(resp.status_code, 400)
+             mock_not_rec.assert_called_once()
+             mock_rec.assert_not_called()
++
++
++class LiveLedAndButtonNavigationTests(TestCase):
++    """Fixes for: live Green/Red LED while recording, firmware vocabulary, button on every page."""
++
++    def setUp(self):
++        button_state.reset()
++        led_state.reset()
++        self.user = User.objects.create_user(
++            username="navuser", email="nav@example.com", password="PasswordNAV123!"
++        )
++        self.client = Client()
++        self.client.login(username="navuser", password="PasswordNAV123!")
++
++    def test_led_command_vocabulary_follows_esp32_firmware_setting(self):
++        from hardware.serial_bridge import _led_command
++
++        with patch.dict("os.environ", {"ESP32_FIRMWARE": ""}):
++            self.assertEqual(_led_command(True), "RECOGNIZED")
++            self.assertEqual(_led_command(False), "NOT_RECOGNIZED")
++        with patch.dict("os.environ", {"ESP32_FIRMWARE": "micropython"}):
++            self.assertEqual(_led_command(True), "AUDIO_DETECTED")
++            self.assertEqual(_led_command(False), "NO_AUDIO")
++        with patch.dict("os.environ", {"ESP32_FIRMWARE": "typo"}):
++            self.assertEqual(_led_command(True), "RECOGNIZED")  # safe default
++
++    def test_send_audio_state_writes_level_command_and_updates_state(self):
++        from hardware.serial_bridge import send_audio_state
++
++        fake_ser = MagicMock()
++        fake_ser.is_open = True
++        with (
++            patch.object(bridge, "_serial", fake_ser),
++            patch.dict("os.environ", {"ESP32_FIRMWARE": "micropython"}),
++        ):
++            self.assertTrue(send_audio_state(True))
++            fake_ser.write.assert_called_with(b"AUDIO_DETECTED\n")
++            self.assertTrue(led_state.snapshot().green_led)
++            self.assertTrue(send_audio_state(False))
++            fake_ser.write.assert_called_with(b"NO_AUDIO\n")
++            self.assertTrue(led_state.snapshot().red_led)
++
++    def test_live_mic_post_drives_hardware_but_plain_browser_post_does_not(self):
++        url = reverse("api_hardware_led")
++        with patch("assessments.views.send_audio_state") as live:
++            resp = self.client.post(
++                url,
++                data=json.dumps({"audio_detected": True, "source": "live_mic"}),
++                content_type="application/json",
++            )
++            self.assertEqual(resp.status_code, 200)
++            live.assert_called_once_with(True, source="live_mic")
++        with patch("assessments.views.send_audio_state") as live:
++            self.client.post(
++                url,
++                data=json.dumps({"audio_detected": True, "source": "browser"}),
++                content_type="application/json",
++            )
++            live.assert_not_called()
++
++    @patch("assessments.services.check_ollama_health", return_value={"available": False})
++    @patch("assessments.views.check_ollama_health", return_value={"available": False})
++    def test_button_listener_on_dashboard_but_not_on_recorder_page(self, *_mocks):
++        dash = self.client.get(reverse("dashboard"))
++        self.assertContains(dash, "hardware_nav.js")
++        rec = self.client.get(reverse("assessment_record"))
++        self.assertNotContains(rec, "hardware_nav.js")
++        self.assertContains(rec, "recorder.js?v=6")
+diff --git a/requirements.txt b/requirements.txt
+index 229f073..040ef6e 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -11,6 +11,7 @@ google-genai>=1.0.0
+ # Audio Validation & Duration Checks
+ pydub>=0.25.1
+ soundfile>=0.12.1
++numpy>=1.26
+ 
+ # HTTP Client (keep if any fallback code still imports requests)
+ requests>=2.31.0
+diff --git a/static/js/hardware_nav.js b/static/js/hardware_nav.js
+new file mode 100644
+index 0000000..de3902c
+--- /dev/null
++++ b/static/js/hardware_nav.js
+@@ -0,0 +1,15 @@
++/**
++ * Pushbutton (ESP32-S3 GPIO 4) on any page except the recorder:
++ * the server pushes a trigger_mic event over SSE; jump to the recorder and auto-start the mic.
++ * (recorder.js owns its own SSE stream on the recorder page, so it is not loaded there.)
++ */
++(function () {
++    if (typeof EventSource === "undefined") {
++        return;
++    }
++    var source = new EventSource("/assessments/api/hardware/events/");
++    source.addEventListener("trigger_mic", function () {
++        source.close();
++        window.location.href = "/assessments/record/?autostart=1";
++    });
++})();
+diff --git a/static/js/recorder.js b/static/js/recorder.js
+index 4a7743d..aae0cdc 100644
+--- a/static/js/recorder.js
++++ b/static/js/recorder.js
+@@ -28,6 +28,7 @@ document.addEventListener("DOMContentLoaded", () => {
+ 
+     const AUDIO_RMS_THRESHOLD = 0.015;
+     const AUDIO_HOLD_MS = 600;
++    const LED_RESEND_MS = 2000; // re-assert level so pulse-style firmware keeps the LED lit
+ 
+     let mediaRecorder = null;
+     let audioChunks = [];
+@@ -47,6 +48,7 @@ document.addEventListener("DOMContentLoaded", () => {
+     let levelCheckInterval = null;
+     let lastLiveAudioState = null;
+     let lastLoudAt = 0;
++    let lastLedSentAt = 0;
+     let hadAudioDuringRecording = false;
+     let currentLedAudioDetected = null;
+     let lastLedSeq = null;
+@@ -153,6 +155,10 @@ document.addEventListener("DOMContentLoaded", () => {
+         }
+         try {
+             audioContext = new AudioCtx();
++            // Recording started by the pushbutton has no user gesture -> context may be suspended
++            if (audioContext.state === "suspended") {
++                audioContext.resume().catch(() => {});
++            }
+             const source = audioContext.createMediaStreamSource(stream);
+             const analyser = audioContext.createAnalyser();
+             analyser.fftSize = 1024;
+@@ -163,6 +169,9 @@ document.addEventListener("DOMContentLoaded", () => {
+             lastLoudAt = 0;
+             hadAudioDuringRecording = false;
+             updateLedBadges(null);
++            // Recording armed, nothing heard yet -> Red LED on the hardware
++            lastLedSentAt = Date.now();
++            pushLedState(false, "live_mic");
+ 
+             levelCheckInterval = setInterval(() => {
+                 if (!isRecording) {
+@@ -184,7 +193,11 @@ document.addEventListener("DOMContentLoaded", () => {
+                 const detectedNow = lastLoudAt > 0 && (now - lastLoudAt) < AUDIO_HOLD_MS;
+                 if (detectedNow !== lastLiveAudioState) {
+                     lastLiveAudioState = detectedNow;
+-                    updateLedBadges(detectedNow);
++                    lastLedSentAt = now;
++                    pushLedState(detectedNow, "live_mic");
++                } else if (now - lastLedSentAt >= LED_RESEND_MS) {
++                    lastLedSentAt = now;
++                    pushLedState(detectedNow, "live_mic");
+                 }
+             }, 100);
+         } catch (err) {
+@@ -473,6 +486,11 @@ document.addEventListener("DOMContentLoaded", () => {
+ 
+     if (recordToggleBtn) {
+         updateLedBadges(null);
++        // Arrived here because the pushbutton was pressed on another page -> start recording
++        if (new URLSearchParams(window.location.search).get("autostart") === "1") {
++            window.history.replaceState(null, "", window.location.pathname);
++            toggleRecording("hardware");
++        }
+         startHardwareEventStream();
+         pollHardwareButton();
+         setInterval(() => {
+diff --git a/templates/assessments/record.html b/templates/assessments/record.html
+index 0ac6ffa..999a71e 100644
+--- a/templates/assessments/record.html
++++ b/templates/assessments/record.html
+@@ -173,5 +173,5 @@
+ {% endblock %}
+ 
+ {% block extra_scripts %}
+-<script src="/static/js/recorder.js?v=5"></script>
++<script src="/static/js/recorder.js?v=6"></script>
+ {% endblock %}
+diff --git a/templates/base.html b/templates/base.html
+index a2f7870..3b567c8 100644
+--- a/templates/base.html
++++ b/templates/base.html
+@@ -172,6 +172,10 @@
+ 
+     <!-- Bootstrap 5 Bundle with Popper -->
+     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
++    {% if user.is_authenticated and request.resolver_match.url_name != 'assessment_record' %}
++    <!-- Physical pushbutton works from every page: jumps to the recorder and starts the mic -->
++    <script src="/static/js/hardware_nav.js?v=1"></script>
++    {% endif %}
+     {% block extra_scripts %}{% endblock %}
+ </body>
+ </html>

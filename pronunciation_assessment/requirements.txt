@@ -1,0 +1,20 @@
+# Django Framework
+django>=5.0,<5.2
+
+# Configuration & Environment
+python-dotenv>=1.0.0
+pyyaml>=6.0.1
+
+# Google Gemini API (Voice Transcription + Grammar Feedback)
+google-genai>=1.0.0
+
+# Audio Validation & Duration Checks
+pydub>=0.25.1
+soundfile>=0.12.1
+
+# HTTP Client (keep if any fallback code still imports requests)
+requests>=2.31.0
+
+# Testing
+pytest>=8.0.0
+pytest-django>=4.8.0

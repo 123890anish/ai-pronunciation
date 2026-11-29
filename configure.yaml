@@ -1,0 +1,41 @@
+# Pronunciation & Grammar Assessment Configuration
+app:
+  name: "Pronunciation & Grammar Assessment"
+  language: "en"
+  timezone: "Asia/Kolkata"
+
+assessment:
+  grammar_correction_enabled: true
+  feedback_enabled: true
+  pronunciation_scoring_enabled: true
+  fluency_scoring_enabled: true
+  stt_provider: "google_gemini"
+  grammar_provider: "google_gemini"
+
+audio:
+  max_upload_mb: 20
+  max_duration_seconds: 180
+  allowed_extensions:
+    - wav
+    - mp3
+    - m4a
+    - webm
+    - ogg
+  allowed_mime_types:
+    - "audio/wav"
+    - "audio/x-wav"
+    - "audio/mpeg"
+    - "audio/mp3"
+    - "audio/mp4"
+    - "audio/x-m4a"
+    - "audio/webm"
+    - "audio/ogg"
+
+llm:
+  temperature: 0.2
+  timeout_seconds: 60
+
+scoring:
+  grammar_weight: 40.0
+  pronunciation_weight: 30.0
+  fluency_weight: 30.0
